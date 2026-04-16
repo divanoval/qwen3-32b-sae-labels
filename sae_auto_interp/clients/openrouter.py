@@ -6,67 +6,57 @@ import httpx
 from ..logger import logger
 from .client import Client
 
-# Preferred provider routing arguments.
-# Change depending on what model you'd like to use.
-PROVIDER = {"order": ["Together", "DeepInfra"]}
 
 class Response:
     def __init__(self, response):
         self.text = response
+
 
 class OpenRouter(Client):
     def __init__(
         self,
         model: str,
         api_key: str = None,
-        base_url="https://openrouter.ai/api/v1/chat/completions",
+        base_url: str = "https://openrouter.ai/api/v1/chat/completions",
+        timeout: float = 120.0,
     ):
         super().__init__(model)
-
         self.headers = {"Authorization": f"Bearer {api_key}"}
-
         self.url = base_url
-        self.client = httpx.AsyncClient()
+        self.client = httpx.AsyncClient(timeout=timeout)
 
     def postprocess(self, response):
         response_json = response.json()
         msg = response_json["choices"][0]["message"]["content"]
         return Response(msg)
 
-    async def generate(
-        self, prompt: str, raw: bool = False, max_retries: int = 1, **kwargs
-    ) -> str:
+    async def generate(self, prompt, raw=False, max_retries=4, **kwargs):
         kwargs.pop("schema", None)
         max_tokens = kwargs.pop("max_tokens", 500)
         temperature = kwargs.pop("temperature", 1.0)
         data = {
             "model": self.model,
             "messages": prompt,
-            # "provider": PROVIDER,
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
-
+        last_exc = None
         for attempt in range(max_retries):
             try:
-                response = await self.client.post(
-                    url=self.url, json=data, headers=self.headers
-                )
+                response = await self.client.post(url=self.url, json=data, headers=self.headers)
+                if response.status_code != 200:
+                    logger.warning(
+                        f"attempt {attempt+1}: HTTP {response.status_code}: {response.text[:300]}"
+                    )
+                    last_exc = RuntimeError(f"HTTP {response.status_code}")
+                    await sleep(2 ** attempt)
+                    continue
                 if raw:
                     return response.json()
-                result = self.postprocess(response)
-
-                return result
-
-            except json.JSONDecodeError:
-                logger.warning(
-                    f"Attempt {attempt + 1}: Invalid JSON response, retrying..."
-                )
-
+                return self.postprocess(response)
             except Exception as e:
-                logger.warning(f"Attempt {attempt + 1}: {str(e)}, retrying...")
-
-            await sleep(1)
-
-        logger.error("All retry attempts failed.")
-        raise RuntimeError("Failed to generate text after multiple attempts.")
+                last_exc = e
+                logger.warning(f"attempt {attempt+1}: {type(e).__name__}: {str(e)[:200]}")
+                await sleep(2 ** attempt)
+        logger.error(f"All {max_retries} attempts failed. last: {last_exc}")
+        raise RuntimeError(f"Failed after {max_retries} attempts: {last_exc}")
